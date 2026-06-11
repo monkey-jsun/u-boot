@@ -1,0 +1,172 @@
+Building U-Boot bootloader.crosvm for riscv64 Cuttlefish
+========================================================
+
+Overview
+--------
+
+U-Boot is the bootloader used by Android Cuttlefish.  AOSP builds separate
+bootloader binaries per VM manager (crosvm, qemu) and per architecture.
+
+For riscv64 + crosvm, AOSP does not currently produce a bootloader, so
+this fork ships the three fixes needed to build one.  The output is
+named `bootloader.crosvm` and drops into `cvd-host_package` alongside
+the other per-arch bootloaders.
+
+This README documents the build recipe end-to-end so that this fork is
+self-contained.
+
+Base: u-boot 2024.04 (via AOSP `u-boot-mainline` branch).
+
+
+Sibling repository layout
+-------------------------
+
+U-Boot's build expects two AOSP sibling repos at fixed relative paths
+(via symlinks in this tree to `../external/dtc` and
+`../bootable/libbootloader`).  Clone them next to this repo:
+
+    workdir/
+      u-boot/                  # this repo
+      external/dtc/            # https://android.googlesource.com/platform/external/dtc
+      bootable/libbootloader/  # https://android.googlesource.com/platform/bootable/libbootloader
+
+Commands:
+
+    git clone https://android.googlesource.com/platform/external/dtc \
+        external/dtc
+    git clone https://android.googlesource.com/platform/bootable/libbootloader \
+        bootable/libbootloader
+
+
+Toolchain
+---------
+
+On a non-riscv64 host:
+
+    sudo apt-get install gcc-riscv64-linux-gnu
+    export CROSS_COMPILE=riscv64-linux-gnu-
+
+On native riscv64, the system `gcc` is enough; leave `CROSS_COMPILE`
+unset.
+
+
+Build
+-----
+
+From the top of this repo:
+
+    scripts/kconfig/merge_config.sh -m -r \
+        configs/qemu-riscv64_smode_defconfig \
+        qemu-minimal.fragment \
+        riscv64.fragment \
+        cuttlefish.fragment \
+        crosvm.fragment \
+        crosvm-riscv64.fragment \
+        avb_unlocked.fragment
+
+    make olddefconfig
+    make -j$(nproc)
+
+Output: `u-boot.bin` (approximately 750 KB).
+
+Quick sanity check on the resulting `.config`:
+
+    grep -E "PCI_ENUM_ONLY|USE_PREBOOT|ANDROID_BOOTLOADER" .config
+
+Should show:
+
+    CONFIG_PCI_ENUM_ONLY=y
+    CONFIG_USE_PREBOOT=y
+    CONFIG_ANDROID_BOOTLOADER=y
+
+
+Installation
+------------
+
+Copy the binary into a Cuttlefish host package:
+
+    cp u-boot.bin <cvd-host>/etc/bootloader_riscv64/bootloader.crosvm
+
+
+Config fragments
+----------------
+
+The build above merges seven fragments on top of
+`qemu-riscv64_smode_defconfig`:
+
+| Fragment                  | Purpose                                       |
+|---------------------------|-----------------------------------------------|
+| qemu-riscv64_smode_defconfig | Base: RISC-V 64-bit supervisor mode        |
+| qemu-minimal.fragment     | Strips unused drivers (net, USB, SCSI, etc.)  |
+| riscv64.fragment          | riscv64-specific: AVB_BUF_ADDR, malloc, SIMPLE_BUS |
+| cuttlefish.fragment       | Android boot: A/B, AVB, bootconfig, EFI, default_env.txt |
+| crosvm.fragment           | crosvm PCI: PCI_ENUM_ONLY=y, PCI_PNP=n        |
+| crosvm-riscv64.fragment   | FDT fix: PREBOOT="setenv fdtaddr ${fdtcontroladdr}" |
+| avb_unlocked.fragment     | AVB_IS_UNLOCKED=y (skip verified boot for dev) |
+
+For a `bootloader.qemu` variant, omit `crosvm.fragment` and
+`crosvm-riscv64.fragment`.  An AOSP-prebuilt `bootloader.qemu` in
+aarch64 cvd-host_package can also be used as-is.
+
+
+The three fork patches
+----------------------
+
+### 1. virtio-console.c compile fix
+
+GCC on riscv64 rejects `static const size_t` at file scope when the
+identifier is later used as an array dimension (not a constant
+expression).  Changed to `#define` so the constants work across all
+architectures.
+
+### 2. default_env.txt: preboot fdtaddr fix
+
+crosvm places the FDT at a dynamic address.  U-Boot saves this as
+`${fdtcontroladdr}` and then relocates itself to high memory,
+overwriting the original FDT.  After relocation the default `fdtaddr`
+(0x80400000) points to freed memory.
+
+The preboot line `preboot=setenv fdtaddr ${fdtcontroladdr}` copies the
+relocated FDT address so `boot_android` passes the correct device tree
+to the kernel.  On aarch64 the original FDT survives relocation, so
+this is a no-op there; on riscv64 it is required.
+
+### 3. crosvm-riscv64.fragment
+
+New config fragment that sets the same FDT fix via `CONFIG_PREBOOT`
+(used when `CONFIG_USE_DEFAULT_ENV_FILE` is off).  Mirrors the existing
+`crosvm-aarch64.fragment` / `crosvm-x86_64.fragment` pattern.
+
+
+Background
+----------
+
+crosvm pre-programs PCI BAR addresses and does not support U-Boot
+reprogramming them.  `PCI_ENUM_ONLY=y` + `PCI_PNP=n` tells U-Boot to
+inherit the existing config.  Without these, U-Boot reprograms PCI
+BARs, crosvm rejects the writes, PCI devices disappear, and the kernel
+cannot find virtio block/console/etc.
+
+AOSP's build system uses the same fragment-merging approach for the
+existing bootloader targets:
+
+* x86_64/crosvm:    qemu-x86_64_defconfig + qemu-minimal + x86_64 + cuttlefish + crosvm + crosvm-x86_64 + avb_unlocked
+* aarch64/crosvm:   qemu_arm64_defconfig + qemu-minimal + arm + cuttlefish + crosvm + crosvm-aarch64 + avb_unlocked
+* riscv64/qemu:     qemu-riscv64_smode_defconfig + qemu-minimal + riscv64 + cuttlefish + avb_unlocked
+* riscv64/crosvm:   same as riscv64/qemu + crosvm + crosvm-riscv64 (this README)
+
+
+Troubleshooting
+---------------
+
+**Build fails with missing dtc**: confirm `external/dtc` exists at the
+sibling path described above.
+
+**PCI devices not found at boot**: verify `CONFIG_PCI_ENUM_ONLY=y` in
+`.config`.  Without it, U-Boot reprograms BARs and crosvm rejects the
+changes.
+
+**Kernel gets no device tree**: confirm that
+`preboot=setenv fdtaddr ${fdtcontroladdr}` is in `default_env.txt`
+*and* that `CONFIG_USE_DEFAULT_ENV_FILE=y` is set (enabled via
+`cuttlefish.fragment`).
