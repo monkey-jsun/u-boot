@@ -23,8 +23,8 @@
 #include "linux/compat.h"
 #include "virtio_console.h"
 
-static const size_t CONTROL_BUFFER_SIZE = 64;
-static const size_t CONTROL_QUEUE_SIZE = 32;
+#define CONTROL_BUFFER_SIZE 64
+#define CONTROL_QUEUE_SIZE 32
 
 static const u32 features[] = {
 	VIRTIO_CONSOLE_F_MULTIPORT,
