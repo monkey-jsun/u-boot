@@ -1,0 +1,7 @@
+# crosvm places the FDT at a dynamic address which U-Boot saves as
+# fdtcontroladdr after relocating to high memory.  Copy it to fdtaddr
+# so boot_android passes the crosvm-generated device tree to the kernel.
+# (On aarch64, CONFIG_SYS_FDT_ADDR=0x80000000 works because the original
+# FDT stays intact, but on riscv64 U-Boot overwrites it during relocation.)
+CONFIG_USE_PREBOOT=y
+CONFIG_PREBOOT="setenv fdtaddr ${fdtcontroladdr}"
